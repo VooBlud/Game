@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Orbit Dodge</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { height: 100%; margin: 0; background:#07090f; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    canvas { display:block; width:100vw; height:100vh; }
+    .ui {
+      position: fixed; left: 14px; top: 14px; color: #dbe7ff;
+      user-select: none; pointer-events: none;
+      text-shadow: 0 2px 12px rgba(0,0,0,.65);
+    }
+    .ui .big { font-size: 18px; font-weight: 700; letter-spacing: .3px; }
+    .ui .small { opacity:.85; font-size: 12px; margin-top: 4px; }
+    .centerBanner {
+      position: fixed; inset: 0; display:flex; align-items:center; justify-content:center;
+      pointer-events:none;
+    }
+    .card {
+      width:min(560px, 92vw);
+      background: rgba(10,14,24,.62);
+      border: 1px solid rgba(120,160,255,.18);
+      box-shadow: 0 20px 60px rgba(0,0,0,.55);
+      backdrop-filter: blur(10px);
+      border-radius: 18px;
+      padding: 18px 18px 16px;
+      color:#eaf2ff;
+    }
+    .card h1 { margin: 0 0 8px; font-size: 22px; letter-spacing:.2px; }
+    .card p { margin: 0 0 10px; opacity:.9; line-height:1.35; }
+    .row { display:flex; gap:12px; flex-wrap: wrap; margin-top: 10px; opacity:.95; }
+    .pill {
+      border: 1px solid rgba(120,160,255,.25);
+      padding: 8px 10px; border-radius: 999px; font-size: 12px;
+      background: rgba(255,255,255,.03);
+    }
+    .hint { margin-top: 12px; font-size: 12px; opacity:.8; }
+    .flash {
+      position: fixed; inset:0; background: rgba(255,255,255,.12);
+      opacity:0; pointer-events:none; transition: opacity .08s linear;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+
+  <div class="ui">
+    <div class="big">Score: <span id="score">0</span> &nbsp;•&nbsp; Best: <span id="best">0</span></div>
+    <div class="small">Hold / click / space to rotate • Release to drift • R to restart</div>
+  </div>
+
+  <div class="centerBanner" id="banner">
+    <div class="card">
+      <h1>Orbit Dodge</h1>
+      <p>You’re the dot orbiting the core. Incoming walls have a gap. Stay inside the gap.</p>
+      <div class="row">
+        <div class="pill">Hold = rotate faster</div>
+        <div class="pill">Near-miss = bonus</div>
+        <div class="pill">Combos = multiplier</div>
+        <div class="pill">Gets faster = sweaty</div>
+      </div>
+      <div class="hint">Press <b>Space</b> or click/tap to start. Press <b>R</b> anytime to restart.</div>
+    </div>
+  </div>
+
+  <div class="flash" id="flash"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const banner = document.getElementById('banner');
+  const flash = document.getElementById('flash');
+
+  // --- HiDPI resize ---
+  function resize() {
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    canvas.width = Math.floor(innerWidth * dpr);
+    canvas.height = Math.floor(innerHeight * dpr);
+    canvas.style.width = innerWidth + 'px';
+    canvas.style.height = innerHeight + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // draw in CSS pixels
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // --- Storage ---
+  const LS_KEY = 'orbit_dodge_best_v1';
+  let best = +localStorage.getItem(LS_KEY) || 0;
+  bestEl.textContent = best.toString();
+
+  // --- Input ---
+  let holding = false;
+  let started = false;
+
+  function setHold(v){ holding = v; if(!started && v) startGame(); }
+  window.addEventListener('pointerdown', () => setHold(true));
+  window.addEventListener('pointerup',   () => setHold(false));
+  window.addEventListener('pointercancel',() => setHold(false));
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') { e.preventDefault(); setHold(true); }
+    if (e.key.toLowerCase() === 'r') restart();
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') { e.preventDefault(); setHold(false); }
+  });
+
+  // --- Game state ---
+  const TAU = Math.PI * 2;
+
+  let tPrev = performance.now();
+  let alive = true;
+
+  // Player orbit params
+  let angle = 0;
+  let angVel = 0;          // radians/sec
+  let radius = 120;        // orbit radius (scales with screen)
+  const dotR = 7;
+
+  // Difficulty
+  let speed = 170;         // wall approach speed (px/sec)
+  let rotAccel = 7.8;      // hold acceleration
+  let rotDrag = 6.0;       // damp
+  let driftAccel = 2.0;    // when not holding (light drift)
+  let gapSize = 1.05;      // radians (gap width)
+  let spawnEvery = 0.95;   // seconds
+  let spawnTimer = 0;
+
+  // Scoring / juice
+  let score = 0;
+  let combo = 0;
+  let mult = 1;
+  let nearMiss = 0;        // near miss streak
+  let screenShake = 0;
+  let flashAmt = 0;
+
+  // Walls: ring segments with a gap
+  const walls = [];
+  // each wall: { r, gapCenter, gapSize, thickness, hue, passed:false }
+
+  function startGame(){
+    started = true;
+    banner.style.display = 'none';
+  }
+
+  function restart() {
+    started = true;
+    banner.style.display = 'none';
+
+    alive = true;
+    angle = 0;
+    angVel = 0;
+    score = 0;
+    combo = 0;
+    mult = 1;
+    nearMiss = 0;
+    screenShake = 0;
+    flashAmt = 0;
+
+    // reset difficulty
+    speed = 170;
+    rotAccel = 7.8;
+    rotDrag = 6.0;
+    driftAccel = 2.0;
+    gapSize = 1.05;
+    spawnEvery = 0.95;
+    spawnTimer = 0;
+
+    walls.length = 0;
+
+    scoreEl.textContent = '0';
+  }
+
+  function die(){
+    alive = false;
+    flashAmt = 1;
+    screenShake = 16;
+
+    if (score > best) {
+      best = score;
+      localStorage.setItem(LS_KEY, String(best));
+      bestEl.textContent = String(best);
+    }
+
+    // show banner with result
+    banner.querySelector('h1').textContent = 'Game Over';
+    banner.querySelector('p').textContent =
+      `Score: ${score} • Best: ${best}. Press Space/click to play again.`;
+    banner.style.display = 'flex';
+    started = false;
+  }
+
+  function rand(a,b){ return a + Math.random()*(b-a); }
+  function wrapAngle(a){
+    a %= TAU;
+    if (a < 0) a += TAU;
+    return a;
+  }
+  function shortestAngleDist(a, b){
+    // distance around circle, result in [0, PI]
+    let d = Math.abs(a-b) % TAU;
+    return d > Math.PI ? TAU - d : d;
+  }
+
+  function spawnWall(){
+    const w = {
+      r: Math.max(innerWidth, innerHeight) * 0.55 + 80,
+      gapCenter: rand(0, TAU),
+      gapSize: gapSize,
+      thickness: 22,
+      hue: rand(190, 235),
+      passed: false,
+    };
+    walls.push(w);
+  }
+
+  function difficultyRamp(dt){
+    // Smooth ramp: every second gets a bit faster / tighter.
+    const k = dt;
+    speed += 5.5 * k;                 // walls faster
+    spawnEvery = Math.max(0.52, spawnEvery - 0.012 * k);
+    gapSize = Math.max(0.62, gapSize - 0.010 * k); // gap gets tighter
+    // tiny increase in rotation "snappiness" to keep it fair
+    rotAccel = Math.min(11.0, rotAccel + 0.003 * k);
+  }
+
+  function scoreTick(dt){
+    // survival score grows steadily + multiplier
+    score += Math.floor((18 * dt) * mult);
+  }
+
+  function addPoints(p){
+    score += p;
+  }
+
+  function uiUpdate(){
+    scoreEl.textContent = String(score);
+  }
+
+  function checkCollision(w){
+    // Collision occurs when wall reaches player radius.
+    // Player is safe if its angle lies within gap.
+    // Convert "within gap" by angle distance to gapCenter <= gapSize/2
+    const a = wrapAngle(angle);
+    const dist = shortestAngleDist(a, w.gapCenter);
+    const safe = dist <= (w.gapSize * 0.5);
+
+    // Near miss: just barely safe
+    const nmBand = 0.10; // radians band near edge
+    const near = safe && dist >= (w.gapSize * 0.5 - nmBand);
+
+    if (!safe) return { hit:true, near:false };
+    return { hit:false, near };
+  }
+
+  // --- Render helpers ---
+  function drawBackground(time){
+    // subtle starfield / gradient
+    const w = innerWidth, h = innerHeight;
+    const cx = w/2, cy = h/2;
+
+    const g = ctx.createRadialGradient(cx, cy, 20, cx, cy, Math.max(w,h)*0.7);
+    g.addColorStop(0, '#0b1022');
+    g.addColorStop(0.65, '#070a12');
+    g.addColorStop(1, '#05060b');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,w,h);
+
+    // orbit glow ring
+    ctx.save();
+    ctx.globalAlpha = 0.55;
+    ctx.strokeStyle = 'rgba(160,190,255,.18)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+
+    // core
+    ctx.save();
+    ctx.fillStyle = 'rgba(210,230,255,.12)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 18, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawWall(w){
+    const cx = innerWidth/2, cy = innerHeight/2;
+
+    // wall is a ring segment excluding the gap.
+    // We'll draw two arcs: from gapEnd -> gapStart around the long way, split into two arcs.
+    const half = w.gapSize/2;
+    const startGap = wrapAngle(w.gapCenter - half);
+    const endGap   = wrapAngle(w.gapCenter + half);
+
+    ctx.save();
+    ctx.lineWidth = w.thickness;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = `hsla(${w.hue}, 90%, 62%, 0.92)`;
+
+    // If gap wraps around 0, the blocked segment is between endGap..startGap.
+    // Draw blocked arcs:
+    if (startGap < endGap) {
+      // gap is normal: blocked is [endGap..TAU] and [0..startGap]
+      ctx.beginPath();
+      ctx.arc(cx, cy, w.r, endGap, TAU);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, w.r, 0, startGap);
+      ctx.stroke();
+    } else {
+      // gap wraps: blocked is [endGap..startGap]
+      ctx.beginPath();
+      ctx.arc(cx, cy, w.r, endGap, startGap);
+      ctx.stroke();
+    }
+
+    // subtle inner glow
+    ctx.globalAlpha = 0.16;
+    ctx.lineWidth = w.thickness + 10;
+    ctx.strokeStyle = `hsla(${w.hue}, 90%, 75%, 1)`;
+    if (startGap < endGap) {
+      ctx.beginPath(); ctx.arc(cx, cy, w.r, endGap, TAU); ctx.stroke();
+      ctx.beginPath(); ctx.arc(cx, cy, w.r, 0, startGap); ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(cx, cy, w.r, endGap, startGap); ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawPlayer(){
+    const cx = innerWidth/2, cy = innerHeight/2;
+    const x = cx + Math.cos(angle) * radius;
+    const y = cy + Math.sin(angle) * radius;
+
+    // trail
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.strokeStyle = 'rgba(210,230,255,.7)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, angle - 0.65, angle - 0.15);
+    ctx.stroke();
+    ctx.restore();
+
+    // dot glow
+    ctx.save();
+    ctx.fillStyle = 'rgba(230,245,255,.95)';
+    ctx.shadowColor = 'rgba(160,200,255,.65)';
+    ctx.shadowBlur = 18;
+    ctx.beginPath();
+    ctx.arc(x, y, dotR, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawCombo(){
+    if (!alive) return;
+    const cx = innerWidth/2, cy = innerHeight/2;
+    ctx.save();
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = 'rgba(220,235,255,.9)';
+    ctx.font = '600 13px system-ui, -apple-system, Segoe UI, Roboto';
+    ctx.textAlign = 'center';
+    const text = mult > 1 ? `x${mult}  (combo ${combo})` : (combo > 0 ? `combo ${combo}` : '');
+    if (text) ctx.fillText(text, cx, cy + radius + 34);
+    ctx.restore();
+  }
+
+  function doJuice(dt){
+    // flash overlay
+    flashAmt = Math.max(0, flashAmt - 2.8*dt);
+    flash.style.opacity = String(Math.min(0.22, flashAmt*0.22));
+
+    // screenshake decay
+    screenShake = Math.max(0, screenShake - 28*dt);
+  }
+
+  // --- Main loop ---
+  function frame(now){
+    const dt = Math.min(0.033, (now - tPrev) / 1000);
+    tPrev = now;
+
+    // dynamic scaling
+    radius = Math.min(innerWidth, innerHeight) * 0.20 + 40;
+
+    // apply screenshake
+    const shake = screenShake;
+    const ox = (Math.random()*2-1) * shake;
+    const oy = (Math.random()*2-1) * shake;
+    ctx.setTransform(1,0,0,1, ox, oy);
+
+    if (started && alive) {
+      // rotation physics
+      const accel = holding ? rotAccel : driftAccel;
+      const target = holding ? 1 : 0.35;          // desired angular velocity
+      // accelerate toward target direction (always same direction = easy/addictive)
+      angVel += (target - angVel) * accel * dt;
+      // drag
+      angVel -= angVel * rotDrag * dt * 0.10;
+      angle = wrapAngle(angle + angVel * TAU * dt * 0.35);
+
+      // spawn / update walls
+      spawnTimer += dt;
+      if (spawnTimer >= spawnEvery) {
+        spawnTimer -= spawnEvery;
+        spawnWall();
+      }
+
+      for (let i = walls.length-1; i >= 0; i--) {
+        const w = walls[i];
+        w.r -= speed * dt;
+
+        // when wall reaches player radius, check collision once
+        if (!w.passed && w.r <= radius + 10) {
+          const res = checkCollision(w);
+          w.passed = true;
+
+          if (res.hit) {
+            die();
+            break;
+          } else {
+            // passed safely: combo + points
+            combo++;
+            if (res.near) {
+              nearMiss++;
+              addPoints(30 + Math.floor(nearMiss * 8));
+              screenShake = Math.min(10, screenShake + 3);
+              flashAmt = Math.min(1, flashAmt + 0.18);
+            } else {
+              nearMiss = Math.max(0, nearMiss - 1);
+              addPoints(12);
+            }
+
+            // multiplier every few walls
+            mult = 1 + Math.floor(combo / 6);
+
+            // little success juice
+            screenShake = Math.min(12, screenShake + 1.2);
+          }
+        }
+
+        // delete walls when offscreen
+        if (w.r < 0) walls.splice(i,1);
+      }
+
+      difficultyRamp(dt);
+      scoreTick(dt);
+      uiUpdate();
+    }
+
+    // draw
+    drawBackground(now);
+    for (const w of walls) drawWall(w);
+    drawPlayer();
+    drawCombo();
+    doJuice(dt);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
